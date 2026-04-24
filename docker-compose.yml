@@ -1,0 +1,137 @@
+version: '3.9'
+
+# ─────────────────────────────────────────────────────────
+#  Line OA Unified Inbox — Production Docker Compose
+#
+#  Services:
+#    nginx     → reverse proxy + SSL termination (port 80/443)
+#    frontend  → React static build (served by nginx inside container)
+#    backend   → Node.js Express + WebSocket (port 3000 internal only)
+#    postgres  → PostgreSQL 16
+#    certbot   → Let's Encrypt auto-renewal
+# ─────────────────────────────────────────────────────────
+
+services:
+
+  # ── Reverse proxy ──────────────────────────────────────
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: inbox_nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/conf.d:/etc/nginx/conf.d:ro
+      - ./nginx/ssl:/etc/nginx/ssl:ro          # SSL certs (Let's Encrypt)
+      - certbot_www:/var/www/certbot:ro        # ACME challenge
+      - frontend_build:/usr/share/nginx/html:ro # React build output
+    depends_on:
+      - backend
+      - frontend
+    healthcheck:
+      test: ["CMD", "nginx", "-t"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    networks:
+      - public
+      - internal
+
+  # ── Frontend build ─────────────────────────────────────
+  # สร้าง React build แล้ว copy ไปใน volume ให้ nginx หยิบใช้
+  frontend:
+    build:
+      context: ../line-inbox-frontend
+      dockerfile: Dockerfile
+      args:
+        # API calls ไป /api (nginx จะ proxy ต่อไปยัง backend)
+        REACT_APP_API_URL: ""
+        # WebSocket ใช้ wss:// โดยอัตโนมัติเมื่อ page โหลดจาก https://
+        REACT_APP_WS_URL: ""
+    container_name: inbox_frontend
+    volumes:
+      - frontend_build:/usr/share/nginx/html  # expose build output
+    networks:
+      - internal
+    # container นี้ไม่ต้อง run ตลอด — เพียงแค่ build แล้วออก
+    # nginx อ่าน static files จาก volume โดยตรง
+    command: >
+      sh -c "cp -r /usr/share/nginx/html/. /build/ && echo 'Frontend build copied'"
+
+  # ── Backend API + WebSocket ───────────────────────────
+  backend:
+    build:
+      context: ../line-inbox-backend
+      dockerfile: Dockerfile
+    container_name: inbox_backend
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      JWT_SECRET: ${JWT_SECRET}
+      FRONTEND_URL: https://${DOMAIN}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # รัน migration ก่อน start server
+    command: sh -c "node src/utils/migrate.js && node src/index.js"
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # ── PostgreSQL ─────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: inbox_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    # ไม่ expose port ออกนอก — เข้าถึงได้เฉพาะ internal network
+
+  # ── Let's Encrypt (certbot) ───────────────────────────
+  certbot:
+    image: certbot/certbot:latest
+    container_name: inbox_certbot
+    volumes:
+      - ./nginx/ssl:/etc/letsencrypt
+      - certbot_www:/var/www/certbot
+    # Renew อัตโนมัติทุก 12 ชั่วโมง (certbot renew จะทำงานเมื่อใกล้หมดอายุ)
+    entrypoint: >
+      sh -c "trap exit TERM;
+             while :; do
+               certbot renew --webroot -w /var/www/certbot --quiet;
+               sleep 12h & wait $${!};
+             done"
+    networks:
+      - public
+
+# ── Networks ──────────────────────────────────────────────
+networks:
+  public:   # nginx เท่านั้นที่อยู่บน network นี้
+  internal: # service-to-service communication (ไม่ expose ออก)
+    internal: true
+
+# ── Volumes ───────────────────────────────────────────────
+volumes:
+  pgdata:         # PostgreSQL data
+  certbot_www:    # Let's Encrypt ACME challenge files
+  frontend_build: # React static build output

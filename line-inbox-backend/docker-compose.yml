@@ -1,0 +1,43 @@
+version: '3.9'
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: line_inbox
+      POSTGRES_USER: lineinbox
+      POSTGRES_PASSWORD: changeme
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lineinbox"]
+      interval: 5s
+      retries: 10
+
+  backend:
+    build: ./line-inbox-backend
+    ports:
+      - "3000:3000"
+    environment:
+      DATABASE_URL: postgresql://lineinbox:changeme@postgres:5432/line_inbox
+      JWT_SECRET: change-this-in-production
+      PORT: 3000
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: sh -c "node src/utils/migrate.js && node src/index.js"
+
+  frontend:
+    build: ./line-inbox-frontend
+    ports:
+      - "3001:80"
+    environment:
+      REACT_APP_API_URL: http://localhost:3000
+      REACT_APP_WS_URL: ws://localhost:3000/ws
+    depends_on:
+      - backend
+
+volumes:
+  pgdata:
